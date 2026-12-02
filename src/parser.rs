@@ -3,6 +3,11 @@ use std::{
     io::{Cursor, Error, ErrorKind, Read, Result as IoResult, Seek, SeekFrom},
 };
 
+const MAX_IMAGE_BYTES: usize = (!0usize) >> 1;
+const MAX_PREALLOC_BYTES: usize = 64 * 1024;
+const READ_CHUNK_BYTES: usize = 8 * 1024;
+const MAX_INITIAL_IMAGES: usize = 64;
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct Toc {
     toctype: u32,
@@ -99,8 +104,11 @@ fn parse_img(i: &mut impl Read) -> IoResult<Image> {
         return Err(Error::new(ErrorKind::Other, "Hotspot outside image"));
     }
 
-    let img_length: usize = (4 * width * height) as usize;
-    let pixels_rgba = i.take_bytes(img_length)?;
+    let img_length = u64::from(width) * u64::from(height) * 4;
+    if img_length > MAX_IMAGE_BYTES as u64 {
+        return Err(Error::new(ErrorKind::Other, "Image too large"));
+    }
+    let pixels_rgba = i.take_bytes(img_length as usize)?;
     let pixels_argb = rgba_to_argb(&pixels_rgba);
 
     Ok(Image {
@@ -151,7 +159,7 @@ pub fn parse_xcursor_stream<R: Read + Seek>(input: &mut R) -> IoResult<Vec<Image
         }
     }
 
-    let mut imgs = Vec::with_capacity(ntoc as usize);
+    let mut imgs = Vec::with_capacity(std::cmp::min(img_indices.len(), MAX_INITIAL_IMAGES));
     for index in img_indices {
         input.seek(SeekFrom::Start(index.into()))?;
         imgs.push(parse_img(input)?);
@@ -183,8 +191,38 @@ impl<R: Read> StreamExt for R {
     }
 
     fn take_bytes(&mut self, len: usize) -> IoResult<Vec<u8>> {
-        let mut data = vec![0; len];
-        self.read_exact(&mut data)?;
+        if len <= MAX_PREALLOC_BYTES {
+            let mut data = vec![0; len];
+            self.read_exact(&mut data)?;
+            return Ok(data);
+        }
+
+        let mut data = Vec::new();
+        let mut buf = [0u8; READ_CHUNK_BYTES];
+        let mut remaining = len;
+
+        while remaining > 0 {
+            let to_read = std::cmp::min(remaining, buf.len());
+            let chunk = &mut buf[..to_read];
+            match self.read(chunk) {
+                Ok(0) => {
+                    return Err(Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                Ok(n) => {
+                    data.extend_from_slice(&chunk[..n]);
+                    remaining -= n;
+                }
+                Err(e) => {
+                    if e.kind() != ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
         Ok(data)
     }
 
@@ -197,8 +235,11 @@ impl<R: Read> StreamExt for R {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_header, parse_toc, parse_xcursor, rgba_to_argb, Image, Toc};
-    use std::io::Cursor;
+    use super::{
+        parse_header, parse_toc, parse_xcursor, parse_xcursor_stream, rgba_to_argb, Image,
+        StreamExt, Toc, MAX_PREALLOC_BYTES,
+    };
+    use std::io::{Cursor, Error, ErrorKind, Read, Result as IoResult};
 
     // A sample (and simple) XCursor file generated with xcursorgen.
     // Contains a single 4x4 image.
@@ -320,5 +361,103 @@ mod tests {
         let initial: &[u8] = &[];
 
         assert_eq!(initial, &rgba_to_argb(initial)[..]);
+    }
+
+    fn build_single_image_xcursor(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
+        let mut data = Vec::with_capacity(64 + pixels.len());
+        data.extend_from_slice(b"Xcur");
+        for &v in &[
+            16u32,
+            1,
+            1,
+            0xfffd_0002,
+            width,
+            28,
+            0x24,
+            0xfffd_0002,
+            width,
+            1,
+            width,
+            height,
+            0,
+            0,
+            0,
+        ] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        data.extend_from_slice(pixels);
+        data
+    }
+
+    #[test]
+    fn test_truncated_max_dimensions_does_not_overallocate() {
+        let empty_pixels = build_single_image_xcursor(0x7fff, 0x7fff, &[]);
+        assert_eq!(empty_pixels.len(), 64);
+
+        for _ in 0..512 {
+            let err = parse_xcursor_stream(&mut Cursor::new(&empty_pixels)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        }
+
+        let partial_pixels = build_single_image_xcursor(0x7fff, 0x7fff, &[0xaa; 128]);
+        assert_eq!(parse_xcursor(&partial_pixels), None);
+    }
+
+    struct PartialInterruptReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+        interrupt_next: bool,
+    }
+
+    impl<'a> Read for PartialInterruptReader<'a> {
+        fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+            if self.interrupt_next {
+                self.interrupt_next = false;
+                return Err(Error::new(ErrorKind::Interrupted, "interrupted"));
+            }
+            self.interrupt_next = true;
+            let remaining = self.data.len() - self.pos;
+            let n = std::cmp::min(std::cmp::min(remaining, buf.len()), self.step);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn test_large_image_and_interrupted_partial_reads() {
+        let width = 129u32;
+        let height = 128u32;
+        let pixel_bytes = (width * height * 4) as usize;
+        assert!(pixel_bytes > MAX_PREALLOC_BYTES);
+
+        let mut raw_pixels = Vec::with_capacity(pixel_bytes);
+        for i in 0..(width * height) {
+            raw_pixels.push((i & 0xff) as u8);
+            raw_pixels.push(((i >> 3) & 0xff) as u8);
+            raw_pixels.push(((i >> 6) & 0xff) as u8);
+            raw_pixels.push(0x80);
+        }
+
+        let file = build_single_image_xcursor(width, height, &raw_pixels);
+        let parsed = parse_xcursor(&file).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].width, width);
+        assert_eq!(parsed[0].height, height);
+        assert_eq!(parsed[0].pixels_rgba, raw_pixels);
+        assert_eq!(parsed[0].pixels_argb[..4], [0x80, 0x00, 0x00, 0x00]);
+
+        let mut stream_with_trailer = raw_pixels.clone();
+        stream_with_trailer.extend_from_slice(b"TAIL");
+        let mut reader = PartialInterruptReader {
+            data: &stream_with_trailer,
+            pos: 0,
+            step: 1021,
+            interrupt_next: true,
+        };
+        let read_back = reader.take_bytes(pixel_bytes).unwrap();
+        assert_eq!(read_back, raw_pixels);
+        assert_eq!(&stream_with_trailer[reader.pos..], b"TAIL");
     }
 }
